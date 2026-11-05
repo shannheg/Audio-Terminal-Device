@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2024 Rockchip Electronics Co., Ltd.
+ */
+
+/dts-v1/;
+
+#include "rk3506.dtsi"
+#include "rk3502.dtsi"
+#include "rk3506g-mini-v10.dtsi"
+//#include "rk3506g-mini-v10-mipi.dtsi"
+#include "rk3506g-mini-v10-rgb.dtsi"
+
+/ {
+	// LED
+	leds {
+		compatible = "gpio-leds";
+		status = "okay";
+		heart_led {
+			label = "run";
+			gpios = <&gpio0 RK_PB5 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "heartbeat";
+			default-state = "off";
+		};
+	};
+
+	// KEY
+	adc_keys: adc-keys {
+		compatible = "adc-keys";
+		status = "disabled";
+		io-channels = <&saradc 2>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <100>;
+
+		vol-up-key {
+			label = "key 1";
+			linux,code = <KEY_1>;
+			press-threshold-microvolt = <575000>;
+		};
+
+		vol-down-key {
+			label = "key 2";
+			linux,code = <KEY_2>;
+			press-threshold-microvolt = <1125000>;
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		linux,cma {
+			compatible = "shared-dma-pool";
+			inactive;
+			reusable;
+			size = <0x1000000>;
+			linux,cma-default;
+		};
+
+		drm_logo: drm-logo@0 {
+			compatible = "rockchip,drm-logo";
+			reg = <0x0 0x0>;
+		};
+	};
+
+	/*codec 节点*/
+	pcm5102: pcm5102 {
+		compatible = "ti,pcm5102a";
+		#sound-dai-cells = <0>;
+		status = "okay";
+	};
+
+	/*
+	machine 节点：用内核现成的驱动 sound/soc/generic/simple-card.c
+	 */
+	sai1_sound: sai1_sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "rk3506-pcm5102";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,mclk-fs = <256>;
+		simple-audio-card,bitclock-master = <&sai1_cpu>;
+		simple-audio-card,frame-master = <&sai1_cpu>;
+
+		sai1_cpu: simple-audio-card,cpu {
+			sound-dai = <&sai1>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&pcm5102>;
+			clocks = <&mclkout_sai1>;
+		};
+	};
+};
+
+&saradc {
+	vref-supply = <&vcc_1v8>;
+	status = "okay";
+};
+
+// UART1 - JP3
+&uart1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&rm_io16_uart1_rx &rm_io17_uart1_tx>;
+	status = "okay";
+};
+
+// UART1 - JP4
+&uart2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&rm_io0_uart2_rx &rm_io2_uart2_tx>;
+	status = "okay";
+};
+
+// UART1 - JP5
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&rm_io15_uart3_rx &rm_io14_uart3_tx>;
+	status = "okay";
+};
+
+// CAN0 - JP6
+&can0 {
+	rockchip,rx-max-data = <18>;
+	assigned-clocks = <&cru CLK_CAN0>;
+	assigned-clock-rates = <200000000>;
+	pinctrl-0 = <&rm_io19_can0_tx &rm_io20_can0_rx>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&i2c2 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&rm_io4_i2c2_scl &rm_io5_i2c2_sda>;
+	status = "okay";
+
+	// RTC
+	rtc_bmf8563: rtc@51 {
+		compatible = "haoyu,hym8563";
+		reg = <0x51>;
+		status = "okay";
+	};
+};
+
+&sai1 {
+	pinctrl-names = "default";
+	/*
+	 * SAI0 的信号只有两种落点：
+	 *  1) 专用脚 GPIO0_A0~A7（功能 1，就是 rk3502.dtsi 里 sai0 默认的
+	 *     sai0_lrck/sclk/mclk/sdo/sdi*_pins）；
+	 *  2) 任意 RM_IO 球，走 RM_IO 交叉开关（功能号 66~73，
+	 *     见 rk3506-pinctrl-rmio.dtsi 里的 rm_ioX_sai0_*）。
+	 * 本板 GPIO0_A0/A2/A3/A4/A5 已分给 UART2、背光 PWM、I2C2，
+	 * 所以这里改用 RM_IO8/9/10（GPIO0_B0/B1/B2）输出 SCLK/LRCK/SDO。
+	 * ！！！功放实际接在哪几根线上，请按原理图替换下面三个 phandle ！！！
+	 */
+	pinctrl-0 = <&rm_io8_sai1_mclk &rm_io9_sai1_sclk &rm_io10_sai1_lrck &rm_io11_sai1_sdo0>;
+	status = "okay";
+};
+
+
+
+&pinctrl {
+	/*
+	 * rockchip pinctrl 必须两层：
+	 *   功能(function)节点  ->  组(group)节点(带 rockchip,pins)
+	 * 组平铺在 &pinctrl 下会变成 "groups = [ ]" 的空 function，r
+	 * pinctrl-0 引用时就会报 unable to find group for node xxx。
+	 */																						
+
+	key {
+		key_gpio4_b2: key-gpio4-b2 {
+			rockchip,pins = <4 RK_PB2 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	/*
+	 * SAI0 不用在这里自定义 group：直接引用 rk3506-pinctrl-rmio.dtsi 里现成的
+	 * rm_ioX_sai0_* 组即可（见上面 &sai0 的 pinctrl-0）。
+	 *
+	 * 特别注意：bank3（GPIO3_x）没有 RM_IO 复用，像 <3 RK_PB0 51> 这种写法会被
+	 * drivers/pinctrl/pinctrl-rockchip.c 的 rockchip_set_rmio() 判为非法
+	 * （dmesg: rmio unsupported bank_num 3 function 36），
+	 * 会让 sai0 在 probe 阶段直接失败。
+	 */
+};
