@@ -1,4 +1,6 @@
 #include "Alsa_Player.h"
+#include "Alsa_Error_Handle.h"
+#include "../player_config.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -17,14 +19,6 @@
 #include <libavutil/samplefmt.h>
 #include <libswresample/swresample.h>
 
-/* 保持当前输出参数；声卡号和支持的格式需在板端确认。 */
-#define ALSA_DEVICE "hw:0,0" // ALSA设备名称,第一个0是声卡号，第二个0是设备号，声卡号从/proc/asound/cards中查看，设备号从/proc/asound/pcm中查看
-#define OUTPUT_RATE 48000 // 输出采样率
-#define OUTPUT_CHANNELS 1 // 输出声道数
-#define OUTPUT_LATENCY 100000 // 输出延迟，单位为微秒
-
-#define PERIOD_FRAMES 1024 // 每次写入的帧数
-#define BUFFER_PERIODS 4 // 缓冲区包含的周期数
 /* 保留原预设：当前用 PERIOD_FRAMES 冲刷重采样尾部，实际 writei 帧数
  * 取决于重采样结果；ALSA 的 period/buffer 仍由 snd_pcm_set_params 协商。
  */
@@ -42,15 +36,18 @@ typedef enum {
     SND_IDLE,        // 空闲
     SND_OPENING,     // 正在打开文件、准备输出
     SND_PLAYING,     // 正在播放
-    SND_PAUSED,      // 已暂停，保留当前会话
+    SND_STOPPING,    // 已暂停：停止 PCM 写入与声卡输出，保留当前会话
     SND_RECOVERING,  // 正在恢复 ALSA
     SND_ERROR,       // 恢复失败等错误
     SND_CLOSING,     // 请求停止当前 PCM 会话，清理后回到空闲
-    SND_STOPPING     // 请求退出，由音频线程清理当前会话后结束
+    SND_MEDIA_CLOSE, // 请求关闭当前媒体会话，清理后回到空闲，不退出音频线程
+    SND_EXITING      // 请求退出，由音频线程清理当前会话后结束
 } SndStatus;
 
 /* 仅作为切换条件，表示不限制原状态；不是播放器运行状态。 */
 #define SND_STATUS_ANY ((SndStatus)-1)
+#define OPENING_RETRY_MAX 3
+#define OPENING_RETRY_WAIT_MS 20
 
 /* PLAYING 内部的文件处理进度，尾部输出完成后才释放当前会话。 */
 typedef enum {
@@ -247,7 +244,7 @@ int alsa_player_play(const char *filename)
 
 
     pthread_mutex_lock(&player->mutex);
-    if (player->snd_status == SND_STOPPING)
+    if (player->snd_status == SND_EXITING)
         ret = AVERROR(ECANCELED);
     else if (player->input_type != INPUT_NONE || player->snd_status != SND_IDLE)
         ret = AVERROR(EBUSY);
@@ -270,7 +267,7 @@ int alsa_player_start_pcm(unsigned int sample_rate, unsigned int channels)
         channels == 0 || channels > 2)
         return AVERROR(EINVAL);
     pthread_mutex_lock(&player->mutex);
-    if (player->snd_status == SND_STOPPING)
+    if (player->snd_status == SND_EXITING)
         ret = AVERROR(ECANCELED);
     else if (player->input_type != INPUT_NONE || player->snd_status != SND_IDLE)
         ret = AVERROR(EBUSY);
@@ -317,8 +314,9 @@ int alsa_player_write_pcm(const int16_t *data, unsigned int frames, int timeout_
     pthread_mutex_lock(&player->mutex);
     session = player->pcm_session;
     while (player->input_type == INPUT_PCM && player->pcm_session == session &&
-           player->pcm_input_frames != 0 && player->snd_status != SND_STOPPING &&
-           player->snd_status != SND_CLOSING && player->snd_status != SND_ERROR && ret == 0) {
+           player->pcm_input_frames != 0 && player->snd_status != SND_EXITING &&
+           player->snd_status != SND_CLOSING && player->snd_status != SND_MEDIA_CLOSE &&
+           player->snd_status != SND_ERROR && ret == 0) {
         if (timeout_ms == 0)
             ret = EAGAIN;
         else if (timeout_ms < 0)
@@ -326,7 +324,8 @@ int alsa_player_write_pcm(const int16_t *data, unsigned int frames, int timeout_
         else
             ret = pthread_cond_timedwait(&player->ready, &player->mutex, &deadline);
     }
-    if (player->snd_status == SND_STOPPING || player->snd_status == SND_CLOSING)
+    if (player->snd_status == SND_EXITING || player->snd_status == SND_CLOSING ||
+        player->snd_status == SND_MEDIA_CLOSE)
         ret = AVERROR(ECANCELED);
     else if (player->input_type != INPUT_PCM || player->pcm_session != session)
         ret = player->pcm_error < 0 ? player->pcm_error : AVERROR(EPIPE);
@@ -352,16 +351,23 @@ static int request_status(SndStatus status)
     if (player == NULL)
         return AVERROR(EINVAL);
     pthread_mutex_lock(&player->mutex);
-    if (status == SND_STOPPING) {
-        player->snd_status = SND_STOPPING;
+    if (status == SND_EXITING) {
+        player->snd_status = SND_EXITING;
         pthread_cond_broadcast(&player->ready);
-    } else if (player->snd_status == SND_STOPPING)
+    } else if (player->snd_status == SND_EXITING) {
         ret = AVERROR(ECANCELED);
-    else if (player->input_type == INPUT_NONE)
+    } else if (status == SND_MEDIA_CLOSE) {
+        if (player->input_type == INPUT_NONE && player->snd_status == SND_IDLE)
+            ret = 0;
+        else if (player->snd_status != SND_CLOSING) {
+            player->snd_status = SND_MEDIA_CLOSE;
+            pthread_cond_broadcast(&player->ready);
+        }
+    } else if (player->input_type == INPUT_NONE) {
         ret = AVERROR(EINVAL);
-    else if (player->snd_status != SND_PLAYING && player->snd_status != SND_PAUSED)
+    } else if (player->snd_status != SND_PLAYING && player->snd_status != SND_STOPPING) {
         ret = AVERROR(EBUSY);
-    else {
+    } else {
         player->snd_status = status;
         pthread_cond_broadcast(&player->ready);
     }
@@ -371,7 +377,7 @@ static int request_status(SndStatus status)
 
 int alsa_player_pause(void)
 {
-    return request_status(SND_PAUSED);
+    return request_status(SND_STOPPING);
 }
 
 int alsa_player_resume(void)
@@ -379,48 +385,29 @@ int alsa_player_resume(void)
     return request_status(SND_PLAYING);
 }
 
-int alsa_player_setStopping(void)
+int alsa_player_close_media(void)
 {
-    return request_status(SND_STOPPING);
+    return request_status(SND_MEDIA_CLOSE);
+}
+
+int alsa_player_exit(void)
+{
+    return request_status(SND_EXITING);
 }
 
 /* snd status状态切换 */
-/* expected 为 SND_STATUS_ANY 时忽略原状态；退出优先，CLOSING 只由收尾分支结束。 */
+/* 退出优先，CLOSING 和 MEDIA_CLOSE 只由对应的收尾分支结束。 */
 static void snd_change_status(SndStatus expected, SndStatus next)
 {
     pthread_mutex_lock(&player->mutex);
-    if (player->snd_status != SND_STOPPING &&
+    if (player->snd_status != SND_EXITING &&
         (player->snd_status != SND_CLOSING || expected == SND_CLOSING) &&
+        (player->snd_status != SND_MEDIA_CLOSE || expected == SND_MEDIA_CLOSE) &&
         (expected == SND_STATUS_ANY || player->snd_status == expected)) {
         player->snd_status = next;
         pthread_cond_broadcast(&player->ready);
     }
     pthread_mutex_unlock(&player->mutex);
-}
-
-/* 只执行暂停操作，硬件能力现场查询，不缓存额外标志。 */
-static int pause_pcm(void)
-{
-    snd_pcm_state_t state = snd_pcm_state(player->pcm_handle);
-    snd_pcm_hw_params_t *params;
-    int ret;
-
-    if (state == SND_PCM_STATE_PREPARED || state == SND_PCM_STATE_PAUSED)
-        return 0;
-    if (state == SND_PCM_STATE_XRUN)
-        return -EPIPE;
-    if (state == SND_PCM_STATE_SUSPENDED)
-        return -ESTRPIPE;
-    if (state != SND_PCM_STATE_RUNNING && state != SND_PCM_STATE_DRAINING)
-        return AVERROR(EBADFD);
-
-    snd_pcm_hw_params_alloca(&params);
-    ret = snd_pcm_hw_params_current(player->pcm_handle, params);
-    if (ret < 0)
-        return ret;
-    if (!snd_pcm_hw_params_can_pause(params))
-        return AVERROR(ENOTSUP);
-    return snd_pcm_pause(player->pcm_handle, 1);
 }
 
 /* 暂停时等待控制请求；排空期间使用有界等待，避免循环空转。 */
@@ -451,7 +438,7 @@ int alsa_player_stop_pcm(int timeout_ms)
         return AVERROR(EINVAL);
     pthread_mutex_lock(&player->mutex);
     session = player->pcm_session;
-    if (player->snd_status == SND_STOPPING)
+    if (player->snd_status == SND_EXITING)
         ret = AVERROR(ECANCELED);
     else if (player->input_type == INPUT_NONE)
         ret = player->pcm_error;
@@ -469,7 +456,7 @@ int alsa_player_stop_pcm(int timeout_ms)
     if (ret < 0)
         return ret;
     pthread_mutex_lock(&player->mutex);
-    if (player->snd_status == SND_STOPPING)
+    if (player->snd_status == SND_EXITING)
         ret = AVERROR(ECANCELED);
     else if (player->input_type == INPUT_PCM && player->pcm_session == session)
         ret = AVERROR(ETIMEDOUT);
@@ -531,31 +518,45 @@ static int open_media(void)
     //打开输入文件，读取文件信息
     ret = avformat_open_input(&player->format_context, player->filename, NULL, NULL);
     if (ret < 0)
-        return ret;
+        goto fail;
     ret = avformat_find_stream_info(player->format_context, NULL);
     if (ret < 0)
-        return ret;
+        goto fail;
 
     //找到最合适的音频流
     player->audio_index = av_find_best_stream(player->format_context,
                                              AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
-    if (player->audio_index < 0)
-        return player->audio_index;
+    if (player->audio_index < 0) {
+        ret = player->audio_index;
+        goto fail;
+    }
 
     //创建并打开解码器
     codec = avcodec_find_decoder(
         player->format_context->streams[player->audio_index]->codecpar->codec_id);
-    if (codec == NULL)
-        return AVERROR_DECODER_NOT_FOUND;
+    if (codec == NULL) {
+        ret = AVERROR_DECODER_NOT_FOUND;
+        goto fail;
+    }
     player->codec_context = avcodec_alloc_context3(codec);
-    if (player->codec_context == NULL)
-        return AVERROR(ENOMEM);
+    if (player->codec_context == NULL) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
     ret = avcodec_parameters_to_context(
         player->codec_context,
         player->format_context->streams[player->audio_index]->codecpar);
     if (ret < 0)
-        return ret;
-    return avcodec_open2(player->codec_context, codec, NULL);
+        goto fail;
+    ret = avcodec_open2(player->codec_context, codec, NULL);
+    if (ret < 0)
+        goto fail;
+    return ret;
+
+fail:
+    avcodec_free_context(&player->codec_context);
+    avformat_close_input(&player->format_context);
+    return ret;
 }
 
 /* 每送入一个压缩包，循环取完其可用的解码帧，再读取下一个包。 */
@@ -596,7 +597,7 @@ static int decode_packet(void)
 }
 
 /* 返回转换后的帧数；frame 为 NULL 时取出重采样器中剩余的 PCM。 */
-/* 仅转换为 ALSA 规定的 48 kHz、单声道、交错 S16，不写播放设备。 */
+/* 按 OUTPUT_RATE 和 OUTPUT_CHANNELS 转换为交错 S16，仅生成 PCM 数据。 */
 static int convert_pcm(const AVFrame *frame)
 {
     int output_samples = PERIOD_FRAMES;//输出的样本数
@@ -690,6 +691,8 @@ void *play_audio(void *arg)
     MediaPhase phase = MEDIA_DECODING;
     SndStatus recover_to = SND_PLAYING;
     int last_error = 0;
+    int media_opened = 0;
+    int opening_retries = 0;
 
     (void)arg;
     if (player == NULL)
@@ -710,7 +713,23 @@ void *play_audio(void *arg)
             break;
 
         case SND_OPENING:
-            ret = player->input_type == INPUT_FILE ? open_media() : 0;
+            if (player->pcm_handle == NULL) {
+                ret = alsa_init();
+                if (ret < 0) {
+                    last_error = ret;
+                    snd_change_status(SND_STATUS_ANY, SND_ERROR);
+                    break;
+                }
+                player->output_rate = 0;
+                player->output_channels = 0;
+            }
+            if (player->input_type == INPUT_FILE && !media_opened) {
+                ret = open_media();
+                if (ret >= 0)
+                    media_opened = 1;
+            } else {
+                ret = 0;
+            }
             /* drain 后 ALSA 处于 SETUP，下一文件播放前重新 prepare。 */
             /* drop 同样回到 SETUP；首次配置已是 PREPARED 时跳过重复准备。 */
             if (ret >= 0) {
@@ -720,25 +739,24 @@ void *play_audio(void *arg)
             }
             if (ret < 0) {
                 last_error = ret;
-                snd_change_status(SND_STATUS_ANY, SND_ERROR);
+                recover_to = SND_OPENING;
+                snd_change_status(SND_OPENING, SND_RECOVERING);
             } else {
-                phase = MEDIA_DECODING;
                 snd_change_status(SND_OPENING, SND_PLAYING);
             }
             break;
 
         case SND_PLAYING:
             pcm_state = snd_pcm_state(player->pcm_handle);
-            if (pcm_state == SND_PCM_STATE_PAUSED) {
-                /* 已暂停的硬件直接恢复；首帧写入前的软件暂停无需重新 prepare。 */
-                /* 暂停恢复保留当前会话，回到统一调度继续处理，不重新 open_media/prepare。 */
-                ret = snd_pcm_pause(player->pcm_handle, 0);
+            if (pcm_state == SND_PCM_STATE_SETUP) {
+                /* 从 SND_STOPPING（drop 暂停）恢复播放时重新 prepare，无缝续播当前会话。 */
+                ret = snd_pcm_prepare(player->pcm_handle);
                 if (ret < 0) {
                     last_error = ret;
                     recover_to = SND_PLAYING;
                     snd_change_status(SND_PLAYING, SND_RECOVERING);
+                    break;
                 }
-                break;
             }
             if (pcm_state == SND_PCM_STATE_XRUN ||
                 pcm_state == SND_PCM_STATE_SUSPENDED) {
@@ -829,47 +847,72 @@ void *play_audio(void *arg)
                 snd_change_status(SND_PLAYING, SND_RECOVERING);
             } else {
                 close_media();
+                media_opened = 0;
+                opening_retries = 0;
                 phase = MEDIA_DECODING;
                 snd_change_status(SND_STATUS_ANY, SND_IDLE);
             }
             break;
 
-        case SND_PAUSED:
-            ret = pause_pcm();
-            if (ret == -EPIPE || ret == -ESTRPIPE || ret == -EINTR) {
-                last_error = ret;
-                recover_to = SND_PAUSED;
-                snd_change_status(SND_PAUSED, SND_RECOVERING);
-            } else if (ret == AVERROR(ENOTSUP) ||
-                       (ret == AVERROR(EBADFD) &&
-                        snd_pcm_state(player->pcm_handle) == SND_PCM_STATE_DRAINING)) {
-                fprintf(stderr, "ALSA pause unavailable: %s\n", snd_strerror(ret));
-                snd_change_status(SND_PAUSED, SND_PLAYING);
-            } else if (ret < 0) {
-                last_error = ret;
-                snd_change_status(SND_STATUS_ANY, SND_ERROR);
-            } else {
-                ret = wait_snd_drain(SND_PAUSED, -1);
+        case SND_STOPPING:
+            /* 暂停当前播放：停止 PCM 写入与声卡 DMA（drop 回到 SETUP），保留当前媒体会话。 */
+            pcm_state = snd_pcm_state(player->pcm_handle);
+            if (pcm_state == SND_PCM_STATE_RUNNING ||
+                pcm_state == SND_PCM_STATE_DRAINING) {
+                ret = snd_pcm_drop(player->pcm_handle);
                 if (ret < 0) {
                     last_error = ret;
-                    snd_change_status(SND_STATUS_ANY, SND_ERROR);
+                    recover_to = SND_STOPPING;
+                    snd_change_status(SND_STOPPING, SND_RECOVERING);
+                    break;
                 }
+            } else if (pcm_state == SND_PCM_STATE_XRUN ||
+                       pcm_state == SND_PCM_STATE_SUSPENDED) {
+                last_error = pcm_state == SND_PCM_STATE_XRUN ? -EPIPE : -ESTRPIPE;
+                recover_to = SND_STOPPING;
+                snd_change_status(SND_STOPPING, SND_RECOVERING);
+                break;
+            }
+            ret = wait_snd_drain(SND_STOPPING, -1);
+            if (ret < 0) {
+                last_error = ret;
+                snd_change_status(SND_STATUS_ANY, SND_ERROR);
             }
             break;
 
-        case SND_RECOVERING:
-            //尝试恢复ALSA设备
-            ret = snd_pcm_recover(player->pcm_handle, last_error, 0);
-            if (ret < 0) {
-                fprintf(stderr, "ALSA playback recovery failed: %s\n", snd_strerror(ret));
-                last_error = ret;
+        case SND_RECOVERING: {//尝试恢复状态
+            int need_reconfig;
+            AlsaErrorAction action;
+
+            if (recover_to == SND_OPENING && opening_retries >= OPENING_RETRY_MAX) {
                 snd_change_status(SND_STATUS_ANY, SND_ERROR);
-            } else {
-                //恢复后继续写入
+                break;
+            }
+            action = alsa_error_handle(&player->pcm_handle, last_error, &need_reconfig);
+            //此时实际参数已丢失，需要重新configure_output，输出采样率和声道数清零，等待下一次配置
+            if (need_reconfig) {
+                player->output_rate = 0;
+                player->output_channels = 0;
+            }
+            if (action == ALSA_ERR_RECOVERED && recover_to != SND_OPENING) {
                 last_error = 0;
                 snd_change_status(SND_RECOVERING, recover_to);
+            } else if ((action == ALSA_ERR_RECOVERED || action == ALSA_ERR_RETRY_OPENING) &&
+                       opening_retries < OPENING_RETRY_MAX) {//最多尝试OPENING_RETRY_MAX次
+                opening_retries++;
+                ret = wait_snd_drain(SND_RECOVERING, OPENING_RETRY_WAIT_MS);
+                if (ret < 0) {
+                    last_error = ret;
+                    snd_change_status(SND_STATUS_ANY, SND_ERROR);
+                } else {
+                    last_error = 0;
+                    snd_change_status(SND_RECOVERING, SND_OPENING);
+                }
+            } else {
+                snd_change_status(SND_STATUS_ANY, SND_ERROR);
             }
             break;
+        }
 
         case SND_ERROR:
             fprintf(stderr, "Audio playback failed (%s): %s\n",
@@ -878,26 +921,49 @@ void *play_audio(void *arg)
             if (player->input_type == INPUT_PCM)
                 player->pcm_error = last_error;
             pthread_mutex_unlock(&player->mutex);
-            snd_pcm_drop(player->pcm_handle);
+            if (player->pcm_handle != NULL)
+                snd_pcm_drop(player->pcm_handle);
             close_media();
+            media_opened = 0;
+            opening_retries = 0;
             phase = MEDIA_DECODING;
             last_error = 0;
             snd_change_status(SND_STATUS_ANY, SND_IDLE);
             break;
 
         case SND_CLOSING:
-            ret = snd_pcm_state(player->pcm_handle) == SND_PCM_STATE_OPEN ? 0 :
-                  snd_pcm_drop(player->pcm_handle);
+            if (player->pcm_handle == NULL ||
+                snd_pcm_state(player->pcm_handle) == SND_PCM_STATE_OPEN)
+                ret = 0;
+            else
+                ret = snd_pcm_drop(player->pcm_handle);
             pthread_mutex_lock(&player->mutex);
             player->pcm_error = ret;
             pthread_mutex_unlock(&player->mutex);
             close_media();
+            media_opened = 0;
+            opening_retries = 0;
             phase = MEDIA_DECODING;
             snd_change_status(SND_CLOSING, SND_IDLE);
             break;
 
-        case SND_STOPPING:
-            snd_pcm_drop(player->pcm_handle);
+        case SND_MEDIA_CLOSE:
+            /* 关闭当前媒体会话并停止声卡输出，清理后回到空闲等待新任务。 */
+            if (player->pcm_handle != NULL &&
+                snd_pcm_state(player->pcm_handle) != SND_PCM_STATE_OPEN)
+                snd_pcm_drop(player->pcm_handle);
+            close_media();
+            media_opened = 0;
+            opening_retries = 0;
+            phase = MEDIA_DECODING;
+            last_error = 0;
+            snd_change_status(SND_MEDIA_CLOSE, SND_IDLE);
+            break;
+
+        case SND_EXITING:
+        //退出音频线程
+            if (player->pcm_handle != NULL)
+                snd_pcm_drop(player->pcm_handle);
             close_media();
             /* 保留退出状态，拒绝新请求；pthread_join 后再销毁播放器。 */
             return NULL;

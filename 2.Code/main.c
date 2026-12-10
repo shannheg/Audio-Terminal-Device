@@ -104,16 +104,6 @@ int main(void)
         return EXIT_FAILURE;
     }
 
-    /* 文件由内部接口传入，程序启动不需要命令行参数。
-     * 后续界面或其他模块可以调用此接口提交下一首音频。
-     */
-    ret = alsa_player_play(ALSA_PLAYER_DEFAULT_FILE);
-    if (ret < 0) {
-        fprintf(stderr, "Submit audio file failed: %d\n", ret);
-        status = EXIT_FAILURE;
-        goto out;
-    }
-
     ret = pthread_create(&screen_tid, NULL, screen_thread, &screen_status);
     if (ret != 0) {
         fprintf(stderr, "Create screen thread failed: %s\n", strerror(ret));
@@ -139,7 +129,7 @@ int main(void)
     }
     usb_started = 1;
 
-    /* 三个工作线程已启动；音频线程播完文件后继续等待文件或 USB PCM。
+    /* 三个工作线程已启动，音频线程常驻等待文件或 USB PCM。
      * 超时仅用于观察界面线程是否结束，不参与音频数据的采集或播放。
      */
     while (!atomic_load(&app_stopping)) {
@@ -158,7 +148,7 @@ out:
     if (usb_started)
         usb_pcm_setStopping();
     if (audio_started)
-        alsa_player_setStopping();
+        alsa_player_exit();
     if (usb_started) {
         ret = pthread_join(usb_tid, NULL);
         if (ret != 0) {

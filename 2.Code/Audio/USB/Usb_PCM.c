@@ -9,17 +9,8 @@
 #include <alsa/asoundlib.h>
 
 #include "../Alsa_Player/Alsa_Player.h"
+#include "../player_config.h"
 #include "Usb_PCM.h"
-
-/* 声卡号、设备号以板端 aplay -l / arecord -l 输出为准。 */
-#define UAC2_DEVICE "hw:1,0"
-#define OUTPUT_RATE 48000
-#define OUTPUT_CHANNELS 2
-#define OUTPUT_LATENCY 100000 /* 各端 ALSA 缓冲延迟请求，单位为微秒。 */
-
-/* 每次请求读取的帧数；实际 ALSA period 由 set_params 协商。 */
-#define PERIOD_FRAMES ALSA_PLAYER_PCM_BLOCK_FRAMES
-#define PCM_WAIT_MS 100
 
 static atomic_int stop_requested = ATOMIC_VAR_INIT(0);
 

@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-/* 按 800 x 480 横屏布局，增益仅用于展示参考图中的初始状态。 */
+/* 按 800 x 480 横屏布局。 */
 #define EQ_BAND_COUNT       3
 #define EQ_GAIN_MIN_DB      (-12)
 #define EQ_GAIN_MAX_DB      12
@@ -22,10 +22,19 @@ static const char *const eq_band_name_en[EQ_BAND_COUNT] = {
     "Bass", "Mid", "Treble"
 };
 
-/* lv_line_set_points() 引用点数组，不能使用函数返回后失效的局部数组。
- * 此处所有实例共用相同的初始示意图；后续联动时应改为每个界面独立存储。
- */
-static lv_point_t eq_curve_points[EQ_CURVE_COUNT][EQ_CURVE_POINTS];
+typedef struct {
+    lv_obj_t obj;
+    lv_obj_t *sliders[EQ_BAND_COUNT];
+    lv_obj_t *values[EQ_BAND_COUNT];
+    lv_obj_t *lines[EQ_CURVE_COUNT];
+    /* lv_line_set_points() 引用点数组，随界面对象存储至子对象删除。 */
+    lv_point_t points[EQ_CURVE_COUNT][EQ_CURVE_POINTS];
+} eq_view_t;
+
+static const lv_obj_class_t eq_view_class = {
+    .instance_size = sizeof(eq_view_t),
+    .base_class = &lv_obj_class,
+};
 
 static void eq_back_event_cb(lv_event_t *event)
 {
@@ -37,12 +46,6 @@ static void eq_reset_event_cb(lv_event_t *event)
 {
     (void)event;
     /* TODO: 重置三段增益、数值和曲线。 */
-}
-
-static void eq_gain_event_cb(lv_event_t *event)
-{
-    (void)event;
-    /* TODO: user_data 为频段编号 0/1/2，后续更新数值、曲线及 EQ 参数。 */
 }
 
 static void eq_bass_boost_event_cb(lv_event_t *event)
@@ -123,33 +126,91 @@ static lv_coord_t eq_curve_y(lv_coord_t x, const lv_coord_t y[EQ_BAND_COUNT])
     return (lv_coord_t)(y[left] + (y[left + 1] - y[left]) * t + 0.5f);
 }
 
-static void eq_curves_create(lv_obj_t *graph)
+static lv_coord_t eq_gain_offset_y(int32_t gain)
 {
+    /* 与 LVGL 竖直滑块一致，从滑轨底部按增益向上计算。 */
+    return EQ_SLIDER_HEIGHT -
+           (gain - EQ_GAIN_MIN_DB) * EQ_SLIDER_HEIGHT /
+           (EQ_GAIN_MAX_DB - EQ_GAIN_MIN_DB);
+}
+
+static void eq_curves_update(eq_view_t *eq)
+{
+    const lv_coord_t zero_y = EQ_SLIDER_TOP + EQ_SLIDER_HEIGHT / 2;
+    lv_coord_t knob_y[EQ_BAND_COUNT];
     unsigned int curve;
     unsigned int point;
     unsigned int band;
 
+    for (band = 0; band < EQ_BAND_COUNT; band++)
+        knob_y[band] = EQ_SLIDER_TOP +
+                      eq_gain_offset_y(lv_slider_get_value(eq->sliders[band]));
+
     for (curve = 0; curve < EQ_CURVE_COUNT; curve++) {
         lv_coord_t y[EQ_BAND_COUNT];
-        lv_obj_t *line;
-        uint8_t shade = (uint8_t)(226 - curve * 18);
+        lv_point_t *points = eq->points[curve];
 
         for (band = 0; band < EQ_BAND_COUNT; band++) {
-            y[band] = EQ_SLIDER_TOP + EQ_SLIDER_HEIGHT / 2 -
-                      eq_initial_gain[band] * (EQ_SLIDER_HEIGHT / 24) *
+            y[band] = zero_y + (knob_y[band] - zero_y) *
                       (int32_t)(curve + 1) / EQ_CURVE_COUNT;
         }
 
         for (point = 0; point < EQ_CURVE_POINTS; point++) {
             lv_coord_t x = point * EQ_GRAPH_WIDTH / (EQ_CURVE_POINTS - 1);
 
-            eq_curve_points[curve][point].x = x;
-            eq_curve_points[curve][point].y = eq_curve_y(x, y);
+            points[point].x = x;
+            points[point].y = eq_curve_y(x, y);
         }
 
-        line = lv_line_create(graph);
+        lv_line_set_points(eq->lines[curve], points, EQ_CURVE_POINTS);
+    }
+}
+
+static void eq_gain_event_cb(lv_event_t *event)
+{
+    eq_view_t *eq = lv_event_get_user_data(event);
+    lv_obj_t *slider = lv_event_get_target(event);
+    unsigned int band;
+
+    for (band = 0; band < EQ_BAND_COUNT; band++) {
+        if (eq->sliders[band] == slider) {
+            lv_label_set_text_fmt(eq->values[band], "%+d dB",
+                                  (int)lv_slider_get_value(slider));
+            eq_curves_update(eq);
+            return;
+        }
+    }
+}
+
+static void eq_knob_draw_event_cb(lv_event_t *event)
+{
+    lv_obj_draw_part_dsc_t *part = lv_event_get_draw_part_dsc(event);
+    lv_obj_t *slider = lv_event_get_target(event);
+    lv_area_t slider_area;
+    lv_coord_t knob_y;
+    lv_coord_t gain_y;
+
+    if (!lv_obj_draw_part_check_type(part, &lv_slider_class, LV_SLIDER_DRAW_PART_KNOB))
+        return;
+
+    /* 滑块可能正在执行 LVGL 内部动画，按曲线使用的当前增益绘制圆点。 */
+    lv_obj_get_coords(slider, &slider_area);
+    gain_y = slider_area.y1 + eq_gain_offset_y(lv_slider_get_value(slider));
+    knob_y = part->draw_area->y1 + lv_area_get_height(part->draw_area) / 2;
+    lv_area_move(part->draw_area, 0, gain_y - knob_y);
+}
+
+static void eq_curves_create(eq_view_t *eq, lv_obj_t *graph)
+{
+    unsigned int curve;
+
+    for (curve = 0; curve < EQ_CURVE_COUNT; curve++) {
+        lv_obj_t *line = lv_line_create(graph);
+        uint8_t shade = (uint8_t)(226 - curve * 18);
+
+        eq->lines[curve] = line;
         lv_obj_set_pos(line, 0, 0);
-        lv_line_set_points(line, eq_curve_points[curve], EQ_CURVE_POINTS);
+        lv_obj_set_size(line, EQ_GRAPH_WIDTH, EQ_GRAPH_HEIGHT);
         lv_obj_set_style_line_color(line,
                                     curve == EQ_CURVE_COUNT - 1 ?
                                     lv_color_hex(0x151515) :
@@ -167,6 +228,7 @@ lv_obj_t *eq_setup_init(lv_obj_t *parent, const lv_font_t *font)
 {
     static const lv_point_t back_points[] = {{18, 0}, {6, 12}, {18, 24}};
     lv_obj_t *view;
+    eq_view_t *eq;
     lv_obj_t *title;
     lv_obj_t *back;
     lv_obj_t *back_line;
@@ -176,7 +238,11 @@ lv_obj_t *eq_setup_init(lv_obj_t *parent, const lv_font_t *font)
     if (parent == NULL)
         parent = lv_scr_act();
 
-    view = lv_obj_create(parent);
+    view = lv_obj_class_create_obj(&eq_view_class, parent);
+    if (view == NULL)
+        return NULL;
+    lv_obj_class_init_obj(view);
+    eq = (eq_view_t *)view;
     lv_obj_remove_style_all(view);
     lv_obj_set_size(view, lv_pct(100), lv_pct(100));
     lv_obj_center(view);
@@ -211,6 +277,7 @@ lv_obj_t *eq_setup_init(lv_obj_t *parent, const lv_font_t *font)
         lv_obj_align(name, LV_ALIGN_TOP_MID, offset, 80);
 
         value = eq_label_create(view, "");
+        eq->values[band] = value;
         lv_label_set_text_fmt(value, "%+d dB", (int)eq_initial_gain[band]);
 #if LV_FONT_MONTSERRAT_32
         lv_obj_set_style_text_font(value, &lv_font_montserrat_32, LV_PART_MAIN);
@@ -223,11 +290,12 @@ lv_obj_t *eq_setup_init(lv_obj_t *parent, const lv_font_t *font)
     lv_obj_set_size(graph, EQ_GRAPH_WIDTH, EQ_GRAPH_HEIGHT);
     lv_obj_align(graph, LV_ALIGN_TOP_MID, 0, 156);
     lv_obj_clear_flag(graph, LV_OBJ_FLAG_SCROLLABLE);
-    eq_curves_create(graph);
+    eq_curves_create(eq, graph);
 
     for (band = 0; band < EQ_BAND_COUNT; band++) {
         lv_obj_t *slider = lv_slider_create(graph);
 
+        eq->sliders[band] = slider;
         /* 透明竖直滑轨，只显示白色圆形控制点。 */
         lv_obj_set_size(slider, 10, EQ_SLIDER_HEIGHT);
         lv_obj_set_pos(slider, eq_band_x[band] - 5, EQ_SLIDER_TOP);
@@ -246,9 +314,10 @@ lv_obj_t *eq_setup_init(lv_obj_t *parent, const lv_font_t *font)
         lv_obj_set_style_shadow_width(slider, 16, LV_PART_KNOB);
         lv_obj_set_style_shadow_opa(slider, LV_OPA_20, LV_PART_KNOB);
         lv_obj_set_ext_click_area(slider, 12);
-        lv_obj_add_event_cb(slider, eq_gain_event_cb, LV_EVENT_VALUE_CHANGED,
-                            (void *)(uintptr_t)band);
+        lv_obj_add_event_cb(slider, eq_gain_event_cb, LV_EVENT_VALUE_CHANGED, eq);
+        lv_obj_add_event_cb(slider, eq_knob_draw_event_cb, LV_EVENT_DRAW_PART_BEGIN, NULL);
     }
+    eq_curves_update(eq);
 
     eq_button_create(view, font != NULL ? "低音增强" : "Bass boost",
                       50, 350, 340, 48, lv_color_hex(0xF4F4F4),

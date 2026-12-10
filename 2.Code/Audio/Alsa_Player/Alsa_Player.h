@@ -2,9 +2,9 @@
 #define ALSA_PLAYER_H
 
 #include <stdint.h>
+#include "../player_config.h"
 
-#define ALSA_PLAYER_DEFAULT_FILE "/oem/yexilijiangta.mp3"
-#define ALSA_PLAYER_PCM_BLOCK_FRAMES 1024
+#define ALSA_PLAYER_PCM_BLOCK_FRAMES PERIOD_FRAMES
 
 /* init：在线程启动前初始化模块内部唯一的播放器及 ALSA 句柄、packet/frame 和线程同步资源。
  * 输出参数由播放线程按文件或 PCM 会话设置。
@@ -44,21 +44,27 @@ int alsa_player_stop_pcm(int timeout_ms);
  */
 void *play_audio(void *arg);
 
-/* 异步请求暂停/继续当前会话，返回 0 表示请求已提交。
- * 无会话返回 -EINVAL；尚未进入播放或正在恢复时返回 -EBUSY。
- * 暂停能力由音频线程现场查询；不支持时记录日志并继续播放。
+/* alsa_player_pause() 异步请求进入 SND_STOPPING，停止 PCM 写入和声卡 DMA 输出，保留当前会话。
+ * alsa_player_resume() 请求从暂停回到 SND_PLAYING，drop 后重新 prepare 并继续播放。
+ * 返回 0 表示请求已提交。无会话返回 -EINVAL，尚未进入播放或正在恢复、收尾时返回 -EBUSY。
+ * 提交退出请求后返回 -ECANCELED。
  * 文件读取及 ALSA recover 等阻塞操作仍可能延后响应。
  */
 int alsa_player_pause(void);
 int alsa_player_resume(void);
 
-/* 异步请求退出音频线程；空闲或暂停等待会被唤醒，由 play_audio 清理并退出。
- * 成功返回 0（重复请求也成功），未初始化返回 -EINVAL。
- * 提交退出请求后，play/pause/resume 返回 -ECANCELED；不再接收新任务。
+/* 异步请求关闭当前媒体会话（文件或 PCM），停止声卡并释放媒体资源后回到空闲。
+ * 不退出常驻音频线程；已空闲时返回 0，退出请求生效后返回 -ECANCELED。
  */
-int alsa_player_setStopping(void);
+int alsa_player_close_media(void);
 
-/* setStopping 后先停止所有提交者并 pthread_join 播放线程，再释放资源。
+/* 异步请求退出常驻音频线程；空闲或暂停等待会被唤醒，由 play_audio 清理并退出。
+ * 成功返回 0（重复请求也成功），未初始化返回 -EINVAL。
+ * 提交退出请求后，play/start_pcm/pause/resume/close_media 返回 -ECANCELED；不再接收新任务。
+ */
+int alsa_player_exit(void);
+
+/* alsa_player_exit 后先停止所有提交者并 pthread_join 播放线程，再释放资源。
  * 销毁后如需重新使用，必须再次初始化并重新启动播放线程。
  */
 void alsa_player_deinit(void);
